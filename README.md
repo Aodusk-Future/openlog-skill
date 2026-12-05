@@ -30,30 +30,11 @@ git clone https://github.com/Aodusk-Future/openlog-skill ~/.claude/skills/openlo
 git clone https://github.com/Aodusk-Future/openlog-skill ~/.codex/skills/openlog
 ```
 
-Using both tools? Clone once to `~/openlog-skill/`, then wire up each client. **Note the asymmetry** (learned the hard way): Claude Code follows symlinks, but Codex does **not** reliably — give Codex a physical copy.
+For a shared checkout, install `SKILL.md`, `scripts/` and `assets/` together. From the checkout root, use the command below to refresh a physical Codex copy. If your existing post-commit hook copies only `SKILL.md`, replace its copy command with this one. A Claude installation symlinking `SKILL.md` can use the resources beside its resolved target. The CLI requires Python 3.9+ and uses the standard library.
 
 ```bash
-git clone https://github.com/Aodusk-Future/openlog-skill ~/openlog-skill
-mkdir -p ~/.claude/skills/openlog ~/.codex/skills/openlog
-
-# Claude Code: symlink — auto-tracks the source
-ln -s ~/openlog-skill/SKILL.md ~/.claude/skills/openlog/SKILL.md
-
-# Codex: physical copy — re-copy after each update
-cp ~/openlog-skill/SKILL.md ~/.codex/skills/openlog/SKILL.md
+rsync -a --exclude __pycache__ SKILL.md scripts assets ~/.codex/skills/openlog/
 ```
-
-To keep the Codex copy in sync automatically, add a git post-commit hook in `~/openlog-skill/`:
-
-```bash
-cat > ~/openlog-skill/.git/hooks/post-commit <<'EOF'
-#!/bin/sh
-cp "$(git rev-parse --show-toplevel)/SKILL.md" ~/.codex/skills/openlog/SKILL.md 2>/dev/null
-EOF
-chmod +x ~/openlog-skill/.git/hooks/post-commit
-```
-
-> **Codex caveat**: skills are scanned at startup. After updating SKILL.md, **fully quit and reopen Codex** (⌘Q, not just closing the window) for it to re-scan. Claude Code picks up symlinked changes on its next session automatically.
 
 Then in any Claude Code or Codex session, type:
 
@@ -69,7 +50,7 @@ Then in any Claude Code or Codex session, type:
 
 ```
 OpenLog/
-├── INDEX.md                          # Minimal table of all modules + one-liner + status
+├── INDEX.md                          # Category tree, module metadata and project rules
 ├── <ModuleA>/
 │   ├── ARCHITECTURE.md               # Module architecture — kept up to date
 │   ├── DEV_LOG.md                    # Dev log, newest entries on top
@@ -81,13 +62,30 @@ OpenLog/
 
 The `OpenLog/` directory is committed to your project's git, so multiple worktrees / multiple agents / multiple humans share the same journal.
 
+### Browse or search from the command line
+
+Run from the project root. This example uses the Codex install path. You can also pass `--root PROJECT` before any subcommand.
+
+```bash
+ol() { python3 ~/.codex/skills/openlog/scripts/openlog.py "$@"; }
+ol init --lang en
+ol add category gameplay --name Gameplay --purpose "Gameplay modules"
+ol add module Combat --name Battle --purpose "Combat flow" --parent gameplay
+ol add module Damage --name "Damage Calculation" --purpose "Calculate final damage" --parent Combat --alias Hits
+ol browse gameplay --recursive
+ol find Hits
+ol find "Battle/Damage Calculation"
+ol edit Damage --parent gameplay
+ol check
+```
+
+`find` returns the stable ID, full display path and module directory. It returns all tied candidates for selection. A leading slash anchors a path at the root. Legacy `Module | One-line definition | Status` tables work immediately. The first edit that needs tree metadata expands the index in place. Moving or renaming a node preserves dossier paths and history.
+
 ### Two-phase workflow
 
 **Startup phase** (when you invoke the skill):
-1. Read `OpenLog/INDEX.md` (the only full read).
-2. Try to fuzzy-match the module name from what you just said.
-3. If matched → read ARCHITECTURE (full), DEV_LOG (first ~40 lines = newest ~5 entries), CURRENT (full). Output a 2-3 sentence handoff summary.
-4. If not matched → ask which module, or create a new one.
+1. Read the project rules and resolve a query by ID, display path, name, alias or keyword. For plain `/openlog`, browse the root nodes.
+2. On ambiguity, choose from full paths and IDs. On pickup, read any open HANDOFF, then ARCHITECTURE, the first 40 lines of DEV_LOG, and CURRENT.
 
 **Wrap-up phase** (only triggered by explicit user signal — "done", "wrap it up", "next task", `/openlog commit`, etc.):
 1. Prepend a new entry to DEV_LOG (timestamp + summary + key files + link to CURRENT items).
@@ -103,7 +101,7 @@ The `OpenLog/` directory is committed to your project's git, so multiple worktre
 
 ## Customisation
 
-The skill is a single markdown file at [`SKILL.md`](SKILL.md). Edit the rules, file templates, or wrap-up triggers to match your team's conventions.
+The workflow entry point is [`SKILL.md`](SKILL.md). Edit the rules, file templates, or wrap-up triggers to match your team's conventions.
 
 A reference English-language version of the skill body is provided at [`SKILL.en.md`](SKILL.en.md). To use it, replace the YAML body of `SKILL.md` with the English content, or rename it directly.
 
@@ -138,30 +136,11 @@ git clone https://github.com/Aodusk-Future/openlog-skill ~/.claude/skills/openlo
 git clone https://github.com/Aodusk-Future/openlog-skill ~/.codex/skills/openlog
 ```
 
-**两个工具都用**？建议 clone 一份到 `~/openlog-skill/`,再分别接上两个客户端。**注意非对称**（踩坑总结）：Claude Code 跟随 symlink,但 Codex **不可靠**——给 Codex 物理副本。
+使用同一份源码安装时，在仓库根目录运行下面的命令更新 Codex 副本。如果已有 post-commit 钩子只复制 `SKILL.md`，请将其复制命令替换为这一行。Claude 通过符号链接读取 `SKILL.md` 时，可从链接目标所在目录找到脚本及模板。索引命令需要 Python 3.9 或更高版本，仅依赖标准库。
 
 ```bash
-git clone https://github.com/Aodusk-Future/openlog-skill ~/openlog-skill
-mkdir -p ~/.claude/skills/openlog ~/.codex/skills/openlog
-
-# Claude Code：symlink——自动跟随源
-ln -s ~/openlog-skill/SKILL.md ~/.claude/skills/openlog/SKILL.md
-
-# Codex：物理副本——每次更新后重新 cp
-cp ~/openlog-skill/SKILL.md ~/.codex/skills/openlog/SKILL.md
+rsync -a --exclude __pycache__ SKILL.md scripts assets ~/.codex/skills/openlog/
 ```
-
-想让 Codex 副本自动同步,在 `~/openlog-skill/` 加一个 git post-commit hook：
-
-```bash
-cat > ~/openlog-skill/.git/hooks/post-commit <<'EOF'
-#!/bin/sh
-cp "$(git rev-parse --show-toplevel)/SKILL.md" ~/.codex/skills/openlog/SKILL.md 2>/dev/null
-EOF
-chmod +x ~/openlog-skill/.git/hooks/post-commit
-```
-
-> **Codex 注意**：skill 在启动时扫描。更新 SKILL.md 后需**完全退出并重开 Codex**（⌘Q,不只是关窗口）才会重新扫描。Claude Code 下次会话自动读取 symlink 变更。
 
 之后在任何 Claude Code 或 Codex 会话里输入：
 
@@ -177,7 +156,7 @@ chmod +x ~/openlog-skill/.git/hooks/post-commit
 
 ```
 OpenLog/
-├── INDEX.md                          # 模块清单（极简表格 + 一句话定位 + 状态）
+├── INDEX.md                          # 分类树、模块元数据及项目约定
 ├── <模块A>/
 │   ├── ARCHITECTURE.md               # 模块架构（保持最新）
 │   ├── DEV_LOG.md                    # 开发日志（倒序，最新在最上）
@@ -189,13 +168,30 @@ OpenLog/
 
 `OpenLog/` 目录跟随项目 git 仓库提交，团队 / 多 worktree / 多 agent 共享同一份档案。
 
+### 从命令行浏览或定位
+
+在目标项目根目录运行。下面使用 Codex 的安装位置，也可在子命令前用 `--root 项目目录` 指定项目。
+
+```bash
+ol() { python3 ~/.codex/skills/openlog/scripts/openlog.py "$@"; }
+ol init --lang zh
+ol add category gameplay --name 玩法 --purpose "玩法模块分组"
+ol add module Combat --name 战斗 --parent gameplay --purpose "战斗流程"
+ol add module Damage --name 伤害结算 --parent Combat --alias 算伤 --purpose "计算最终伤害"
+ol browse gameplay --recursive
+ol find 算伤
+ol find 战斗/伤害结算
+ol edit Damage --parent gameplay
+ol check
+```
+
+`find` 返回稳定 ID、完整显示路径和模块目录。同名时返回候选路径供选择，路径开头加 `/` 可指定从根匹配。旧的「模块｜一句话定位｜状态」三列表直接可用，首次写入树状元数据时自动扩表。移动或改名保留原有档案路径和历史。
+
 ### 两阶段工作流
 
 **启动阶段**（唤起 skill 时）：
-1. Read `OpenLog/INDEX.md`（唯一允许的全量读）
-2. 尝试从你的指令里模糊匹配模块名
-3. 匹配到 → 读 ARCHITECTURE（全文）+ DEV_LOG（前 40 行 ≈ 最近 5 条）+ CURRENT（全文），输出 2-3 句话接手摘要
-4. 未匹配 → 询问要开发哪个模块，或新建
+1. 读取项目约定，然后按 ID、显示路径、名称、别名或关键词定位。直接输入 `/openlog` 会列出根节点。
+2. 同名时按完整路径和 ID 选择。接手模块时先检查 HANDOFF，再读取 ARCHITECTURE、DEV_LOG 前 40 行和 CURRENT。
 
 **收尾阶段**（仅在用户明确发信号时触发——"做完了""收尾""下一个任务""`/openlog 收尾`"等）：
 1. 在 DEV_LOG 顶部插一条新记录（时间戳 + 摘要 + 关键文件 + 关联 CURRENT 条目）
@@ -211,7 +207,7 @@ OpenLog/
 
 ## 自定义
 
-整个 skill 就是一个 markdown 文件 [`SKILL.md`](SKILL.md)，规则、模板、触发口令都可以按团队习惯改。
+技能工作流入口为 [`SKILL.md`](SKILL.md)，规则、模板、触发口令都可以按团队习惯改。
 
 如需英文版 skill body，参考 [`SKILL.en.md`](SKILL.en.md)。把 `SKILL.md` 的正文替换为英文内容，或者直接改名使用即可。
 

@@ -17,3 +17,6 @@ ehthumbs.db
 # Temp
 *.log
 *.tmp
+
+# Python catalogue CLI
+__pycache__/

@@ -7,6 +7,12 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## Unreleased
+
+- Added a standalone catalogue CLI for category and module trees, stable IDs, path and alias lookup, and subtree moves. Module dossiers stay at their original paths.
+- Existing Chinese and English flat indexes can be read and updated in place. Tree metadata is added on demand.
+- The skill bundles its Python scripts and bilingual dossier templates alongside `SKILL.md`.
+
 ## [0.3.0] — 2026-06-06
 
 Session-end handoff mechanism + step-0 wrap-up guard + slim-down pass.

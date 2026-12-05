@@ -1,7 +1,7 @@
 ---
 name: openlog
 description: |-
-  Start or resume per-module development work — browse the module catalogue under the project root's `OpenLog/`, quickly pick up an existing module's latest progress, or scaffold a fresh module's documentation (architecture / dev log / current stage). When a task wraps up, automatically maintain these three documents so the next session or agent can re-enter with minimal tokens.
+  Start or resume per-module development work — browse the category tree and resolve modules by ID, path or alias under the project root's `OpenLog/`, quickly pick up an existing module's latest progress, or scaffold a fresh module's documentation (architecture / dev log / current stage). When a task wraps up, automatically maintain these three documents so the next session or agent can re-enter with minimal tokens.
   Trigger conditions: user types `/openlog`, or says things like "start working on module X", "pick up module X", "which module are we doing", "kick off module work", "write a dev-log entry for this module" — any module-level start / wrap-up signal in a large project.
 ---
 
@@ -44,59 +44,25 @@ OpenLog/
 
 ## Startup phase (the most token-efficient entry)
 
-Execute in order:
+### Resolve and browse
 
-### Step 1: Make sure `OpenLog/INDEX.md` exists
+Run with Python 3.9+ from the target project root. Here `ol` stands for `python3 "<skill directory>/scripts/openlog.py"`, relative to the real SKILL.md file (resolve symlinks). Use `ol --root "<project>" <command>` to select another project. Its data lives under its own `OpenLog/`.
 
-- If the project root has no `OpenLog/`, create it.
-- If there is no `INDEX.md`, write the empty template below:
+1. On first use, run `ol init --lang en` to create the index from the bundled template. Use an existing index directly. Read the project preamble with `ol rules` before pickup. Read a referenced CONVENTIONS.md when creating a foundational submodule, changing a cross-module contract, or explicitly asked to follow project conventions.
+2. For a module hint, run `ol find "<query>"`. Resolution order is stable ID, full display path, segment-aligned path suffix, exact name or alias, then substring in ID, name, aliases or purpose. Separate path segments with `/` and use a leading `/` to anchor at the root. Matching is case-insensitive. Register bilingual synonyms as aliases.
+3. On a unique module match, follow the requested pickup, status or handoff branch. Use the returned original ID for every `<Module>` below and the returned `directory` for its files. On ambiguity, show full candidate paths and IDs for selection. On a miss, allow a new search, browse or creation.
+4. For plain `/openlog`, list roots with `ol browse`. Use `ol browse "<query>"` for direct children and append `--recursive` for a subtree. Both modules and categories can have children. Picking up a module opens its own dossier. Selecting a category lists its children.
 
-  ```markdown
-  # OpenLog Module Index
+### Maintain the tree
 
-  > Engineering conventions (cross-cutting) see [CONVENTIONS.md](CONVENTIONS.md) (optional; ignore if absent).
+`INDEX.md` is the catalogue. Each node has a globally unique ID, parent ID (empty for roots), type, display name, aliases, purpose and status. Categories need only an index row. Module dossiers stay at `OpenLog/<ID>/`. Display names are unique among siblings and can repeat on different branches.
 
-  ## Cross-module collaboration rules
-  1. A boundary = a named contract (interface / data shape); depend on the contract, not on the internals.
-  2. The more foundational (depended-upon) module owns the contract — keep it stable, prefer additive changes; downstreams write adapters and only file requests.
-  3. Contracts live in the owner's ARCHITECTURE → Key Interfaces; consumers cite them in their Dependencies. If mismatch is found, record a TODO locally first and discuss with the owner before changing the contract.
-  4. Filing cross-module requests: append to the owner's CURRENT "External Requests (inbox)" (with date + source module), but **never modify the other module's contract/decisions** — contracts only change when the owner triages them into their ARCHITECTURE.
+- Create a category with `ol add category gameplay --name Gameplay --purpose "Gameplay modules"`.
+- Rename or move a subtree with `ol edit Combat --name Battle --parent gameplay`. Use `--parent ""` to return it to the root. Only the node's index row needs changing.
+- Replace the alias list with `ol edit Damage --alias Hits --alias 算伤`. Repeat the flag for each alias.
+- Run `ol check` after manual edits to validate unique IDs, existing parents, acyclicity and unique sibling names. Legacy Chinese and English three-column tables are read as root modules with their original names as IDs and display names. Reads preserve the file. Root additions and status changes stay in the old format when representable. The first edit requiring tree metadata expands the table.
 
-  | Module | One-line definition | Status |
-  |--------|---------------------|--------|
-  ```
-
-  These "Cross-module collaboration rules" are the skill's default meta-rules, universal across projects. **Do not remove them** unless the user explicitly asks for a different collaboration model.
-
-### Step 2: Read `OpenLog/INDEX.md` (once, in full)
-
-Load the entire module catalogue + the "Cross-module collaboration rules" at the top into context. This is the only "full read" allowed in this phase.
-
-**Conditional read of CONVENTIONS.md**: read in full only if INDEX has the pointer AND the task involves "creating a foundational sub-module / touching a cross-module contract / user explicitly says 'per project conventions'"; otherwise skip.
-
-### Step 3: Try **fuzzy module-name matching** (preferred over asking)
-
-If the user **already mentioned a module name or description** when invoking the skill (e.g. "work on the combat module", "pick up X's config"), try to match first:
-
-1. Do a fuzzy keyword match against both the "Module" and "One-line definition" columns of INDEX (substring, case-insensitive, supports CN/EN cross-reference).
-2. **Exactly 1 hit** → go straight to branch A, skip the question, but add a confirmation line before the handoff summary: "(auto-matched module `<Module>`)".
-3. **2+ hits** → use AskUserQuestion to let the user pick among candidates (use AskUserQuestion when ≤ 4 candidates; otherwise fall back to step 4's text-list flow).
-4. **0 hits** → proceed to step 4.
-
-If the user invoked the skill with no module hint (e.g. plain `/openlog`), skip straight to step 4.
-
-### Step 4: Let the user pick a module
-
-**Choose interaction by module count**:
-
-- **≤ 3 modules** (so total options including "+ new module" ≤ 4) → use `AskUserQuestion`
-- **≥ 4 modules** → AskUserQuestion can't fit (max 4 options). Print the INDEX table directly and end with:
-
-  > Reply with a module name (any substring works), or reply `new` to create a new module.
-
-  Wait for the user's text reply, then do a fuzzy match again. Same matching rules as step 3.
-
-### Step 5: Branch based on the user's choice
+### Follow the requested action
 
 #### Branch A: Pick up an existing module
 
@@ -137,25 +103,17 @@ Then execute the user's instruction. **Important**: if the user pivots to someth
 
 #### Branch B: Create a new module
 
-1. Use `AskUserQuestion` to collect (in one go):
-   - Module name (kebab-case or PascalCase — match the project's code style)
-   - One-line purpose
-2. Create the directory `OpenLog/<Module>/`
-3. Inside, create the three files using the "File templates" section below
-4. Append a row to `OpenLog/INDEX.md`: `| <Module> | <one-line purpose> | 🟢 active |`
-5. Output one line of confirmation: "Module `<Module>` is set up. Ready to start development." — then wait for the user's next instruction.
+Determine the stable ID, display name, one-line purpose and optional parent from the request. Resolve a supplied parent to its ID first. Default to the root. For example:
+
+```bash
+ol add module Damage --name "Damage Calculation" --parent Combat --alias Hits --purpose "Calculate final damage"
+```
+
+The command validates the index, scaffolds the three files and registers the module. It preserves an existing complete dossier and reports a conflict on an incomplete directory. Confirm the returned ID.
 
 #### Branch C: Change module status (pause / done / resume)
 
-If the user's invocation is a status-change action ("pause module X", "X is done", "archive X", "resume X"), skip reading the module docs and:
-
-1. Find the row in INDEX.md, update the "Status" column:
-   - Pause → 🟡 paused
-   - Done → ✅ done
-   - Resume → 🟢 active
-2. If becoming ✅ done, optionally rewrite CURRENT.md as a final delivery summary (5-10 lines)
-3. Append a status-change record to the top of DEV_LOG.md
-4. Output confirmation; do not enter development flow.
+Resolve the module, then run `ol edit "<ID>" --status paused` (choices: `active`, `paused`, `done`). Record the transition at the top of its DEV_LOG. On completion, optionally turn CURRENT into a final delivery summary. Status applies only to the selected module.
 
 #### Branch D: Leave a handoff (create / overwrite HANDOFF.md)
 
@@ -311,37 +269,13 @@ Archiving doesn't need to happen on every wrap-up — checking once every ~10 wr
 
 ### ARCHITECTURE.md
 
-```markdown
-# <Module> Architecture
-
-## Purpose
-(2-3 lines: what problem does this module solve, where does it sit in the system)
-
-## Key Interfaces (this module's contract declaration as owner)
-- `<Interface>.<Method>(...)` — `<path/to/file>:<line>` — one-line responsibility
-- ...
-
-## Dependencies
-- Upstream: <list of upstream modules> (consumed via their ARCHITECTURE → Key Interfaces contracts)
-- Downstream: <list of downstream modules> (consume this module's Key Interfaces)
-
-## File List
-- `<path/to/file>` — one-line responsibility
-- ...
-
-## Design Decisions
-(Append as needed, 1-3 lines each. Record "why", not "what".)
-```
+[ARCHITECTURE.md](assets/en/ARCHITECTURE.md)
 
 **"Key Interfaces" is the contract-owner declaration**: anything here is open to all downstreams. The owner is responsible for "additive-only" stability; downstreams that want new interfaces should append a request to the owner's CURRENT "External Requests (inbox)" and wait for triage — **never edit this section directly.**
 
 ### DEV_LOG.md
 
-```markdown
-# <Module> Dev Log
-
-(Newest entries on top. Each entry 3-5 lines.)
-```
+[DEV_LOG.md](assets/en/DEV_LOG.md)
 
 **Review-entry convention** (dual-agent cross-review / code review): prefix review entries with `[review]`, and record three things in the body—*what was reviewed / verdict / what changed*. Example:
 ```markdown
@@ -353,29 +287,7 @@ Archiving doesn't need to happen on every wrap-up — checking once every ~10 wr
 
 ### CURRENT.md
 
-```markdown
-# <Module> Current Stage
-
-**Last updated**: YYYY-MM-DD HH:MM
-**Stage goal**: <one-line goal for this stage>
-
-## Done
-- <key delivered items>
-
-## In Progress
-- <ongoing work; note blockers in parentheses if any>
-
-## Next
-1. <next action>
-2. <next action>
-
-## External Requests (inbox)
-- YYYY-MM-DD [<source module>] <request description>
-(Consumers append here; this module as contract owner triages — accepted → moved into ARCHITECTURE Key Interfaces, then deleted; rejected → noted with reason, then deleted; deferred → moved into Known Issues / TODO.)
-
-## Known Issues / TODO
-- [ ] <to-do>
-```
+[CURRENT.md](assets/en/CURRENT.md)
 
 ### HANDOFF.md (optional, one-shot — created by branch D, deleted by branch E)
 
