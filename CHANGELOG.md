@@ -9,6 +9,12 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+- Added guarded JSON writes, separate handoff and tested commit comparisons, and module preflight against the tracking branch. Remote refresh requires explicit `--fetch`.
+- Added `check --deep` for references, handoff age, version evidence, inbox and architecture review, plus `--strict` for CI.
+- Added single-call `ol context`, local Git snapshots and optional stale-context detection for wrap-up. Both skill languages defer write instructions until needed. New module templates omit sample tasks.
+- `ol check` now validates module files by default. Use `--index-only` for the previous scope.
+- Added project-wide manual (default), task, milestone and commit wrap-up modes. Use `ol mode` to view or change the setting. The read-only `ol wrapup-check` evaluates events and verifies designated Git commits.
+- Manual wrap-up now requires a clear logging request. Switching modules or requesting a Git commit alone no longer triggers logging.
 - Added a standalone catalogue CLI for category and module trees, stable IDs, path and alias lookup, and subtree moves. Module dossiers stay at their original paths.
 - Existing Chinese and English flat indexes can be read and updated in place. Tree metadata is added on demand.
 - The skill bundles its Python scripts and bilingual dossier templates alongside `SKILL.md`.

@@ -67,7 +67,7 @@ class Catalog:
         for node in nodes:
             safe_segment(node.id, "ID")
             safe_segment(node.name, "name")
-            if key(node.id) in ("index.md", "conventions.md", ".openlog-write-lock", "-", "—"):
+            if key(node.id) in ("index.md", "conventions.md", "config.json", ".openlog-write-lock", "-", "—"):
                 raise ValueError(f"reserved ID: {node.id}")
             if key(node.id) in self.ids:
                 raise ValueError(f"duplicate ID: {node.id}")

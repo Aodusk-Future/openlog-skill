@@ -1,8 +1,8 @@
 # OpenLog
 
-> A lightweight per-module development journal for [Claude Code](https://claude.com/claude-code) and [Codex CLI](https://github.com/openai/codex) — keep architecture, dev log, and current-stage notes for every module of a large project, so any future session or agent can pick up the work in under 1k tokens.
+> A lightweight per-module development journal for [Claude Code](https://claude.com/claude-code) and [Codex CLI](https://github.com/openai/codex) — keep architecture, dev log, and current-stage notes for every module of a large project, so agents can resume work with one CLI call.
 >
-> 一个轻量级的"按模块开发档案"工具,同时支持 [Claude Code](https://claude.com/claude-code) 和 [Codex CLI](https://github.com/openai/codex)——为大型项目的每个模块沉淀架构说明、开发日志、当前断点,让未来任何会话 / agent 都能在 1k token 以内接手工作。
+> 一个轻量级的"按模块开发档案"工具,同时支持 [Claude Code](https://claude.com/claude-code) 和 [Codex CLI](https://github.com/openai/codex)——为大型项目的每个模块沉淀架构说明、开发日志、当前断点,让 Agent 通过一次 CLI 调用接手工作。
 
 [中文版说明 ↓](#中文)
 
@@ -50,6 +50,7 @@ Then in any Claude Code or Codex session, type:
 
 ```
 OpenLog/
+├── config.json                       # Optional project wrap-up mode
 ├── INDEX.md                          # Category tree, module metadata and project rules
 ├── <ModuleA>/
 │   ├── ARCHITECTURE.md               # Module architecture — kept up to date
@@ -76,6 +77,7 @@ ol browse gameplay --recursive
 ol find Hits
 ol find "Battle/Damage Calculation"
 ol edit Damage --parent gameplay
+ol context Damage
 ol check
 ```
 
@@ -84,20 +86,51 @@ ol check
 ### Two-phase workflow
 
 **Startup phase** (when you invoke the skill):
-1. Read the project rules and resolve a query by ID, display path, name, alias or keyword. For plain `/openlog`, browse the root nodes.
-2. On ambiguity, choose from full paths and IDs. On pickup, read any open HANDOFF, then ARCHITECTURE, the first 40 lines of DEV_LOG, and CURRENT.
+1. Run `ol context QUERY` for a single JSON response with module metadata, project rules, mode, any handoff, architecture, recent log, current progress and a local fingerprint (`base`). Ambiguous queries return candidates. A category returns only its node.
+2. For a versioned handoff, `handoff_meta` holds the saved metadata. `handoff_diff` and `verified_diff` compare local HEAD with the saved and tested commits respectively. A dirty tree cannot be reproduced from HEAD alone. Text-only handoffs remain readable.
 
-**Wrap-up phase** (only triggered by explicit user signal — "done", "wrap it up", "next task", `/openlog commit`, etc.):
+**Wrap-up phase** follows the project mode described below. The agent runs these steps once per outcome.
 1. Prepend a new entry to DEV_LOG (timestamp + summary + key files + link to CURRENT items).
 2. Update CURRENT (move "in progress" items, log new blockers, refresh timestamp).
 3. Update ARCHITECTURE **only** if interfaces / dependencies / key files changed.
 4. Auto-archive old DEV_LOG entries when the file exceeds 500 lines.
 
-### Designed for low token cost
+### Choose when to wrap up
 
-- Resuming a module: typically **700-1000 tokens** of reads, no grep, no whole-codebase exploration.
-- Creating a module: **~300 tokens**.
-- Wrap-up: **~150-400 tokens** (ARCHITECTURE updates are skipped most of the time).
+In chat, use `/openlog mode` to see the current mode or `/openlog mode milestone` to switch. The equivalent CLI commands are `ol mode` and `ol mode milestone`. The setting is shared across the project in `OpenLog/config.json`, for example `{"wrapup_mode": "milestone"}`. Projects without a setting use manual mode.
+
+| Mode | When the agent records progress |
+| --- | --- |
+| `manual` (default) | You explicitly request a log entry |
+| `task` | Each clearly defined development task is complete |
+| `milestone` | You accept a batch of work, with one entry for the batch |
+| `commit` | A Git commit you designated succeeds and its hash is verified |
+
+Use `/openlog wrapup` to record once in any mode. The alias `/openlog commit` also requests a log entry. Neither command runs Git commit. For commit mode, identify the commit in advance or supply its hash. The active agent checks the event and updates the documents. There is no background watcher or Git hook.
+
+To preview the decision without writing, run `ol wrapup-check milestone-accepted` or `ol wrapup-check commit-completed --commit <SHA>`. See all events with `ol wrapup-check --help`. Invalid configuration stops the check and is reported by `ol check`.
+
+### Agent checks
+
+- Pickup uses the first 40 lines of DEV_LOG and returns up to two recent timestamped entries for standard logs. `log_more` indicates omitted text. A review warning uses the last Git change for a clean tracked architecture file, otherwise its modification time. Write instructions load on demand from `assets/en/WRITE.md` or `assets/zh/WRITE.md`.
+- Pass the original module ID and base to `ol wrapup-check request --module ID --base BASE` (substitute the actual event). A changed local context returns `stale` and exit 1. Reload and reconcile before writing. This checks the module, rules, mode and dossier including the 40-line log window. The preview holds no lock across commands. Use the guarded writer below.
+- `ol check` validates the index, configuration and module files. Missing, empty, unreadable or symlinked dossiers fail. Length limits and unregistered dossier directories produce warnings. Issues use `[code, module, file?]`. Use `ol check --index-only` to skip dossier checks during migration.
+- `ol check --deep` also checks local Markdown links in active documents, project-relative paths in architecture file lists, inboxes over 5 items, handoffs over 7 days old, version evidence and architecture drift (over 30 days with at least 5 newer log entries). Add `--strict` to fail on warnings. Checks never repair files.
+
+### Multi-device writes
+
+Keep one primary writer per module. Different modules can progress independently. `ol preflight Combat --base BASE` checks local conflicts and the current branch's cached upstream. Add `--fetch` for a network refresh without merging. A missing upstream is unknown. Changes that have not reached a shared remote are invisible to other clones.
+
+```bash
+# BASE comes from ol context Combat. Supply the actual event and evidence.
+ol write Combat request --base "$BASE" <<'JSON'
+{"entry":"## 2026-01-01 12:00 — Tests passed","handoff":{"body":"Review pending","environment":"Cloud","verified":"v1.2","deployed":"NAS v1.1","next_agent":"Mac","milestone":"M5"}}
+JSON
+```
+
+The JSON patch accepts full `current` and `architecture` documents, one prepended `entry`, and a `handoff` object. Set `handoff.verified_commit` only for an actual tested SHA. The CLI resolves it locally, captures time and Git state and leaves unknown fields null. Existing handoffs require confirmation before `--replace-handoff` or `--close-handoff`. For closure include the absorbed information in the patch.
+
+The writer checks the event, local base, merge conflicts and incoming module changes under the shared checkout lock. Each file replacement is atomic. A multi-file patch is not a transaction. Reload context after interruption. External editors and other clones do not share this lock.
 
 ## Customisation
 
@@ -156,6 +189,7 @@ rsync -a --exclude __pycache__ SKILL.md scripts assets ~/.codex/skills/openlog/
 
 ```
 OpenLog/
+├── config.json                       # 可选的项目收尾模式
 ├── INDEX.md                          # 分类树、模块元数据及项目约定
 ├── <模块A>/
 │   ├── ARCHITECTURE.md               # 模块架构（保持最新）
@@ -182,6 +216,7 @@ ol browse gameplay --recursive
 ol find 算伤
 ol find 战斗/伤害结算
 ol edit Damage --parent gameplay
+ol context Damage
 ol check
 ```
 
@@ -190,20 +225,51 @@ ol check
 ### 两阶段工作流
 
 **启动阶段**（唤起 skill 时）：
-1. 读取项目约定，然后按 ID、显示路径、名称、别名或关键词定位。直接输入 `/openlog` 会列出根节点。
-2. 同名时按完整路径和 ID 选择。接手模块时先检查 HANDOFF，再读取 ARCHITECTURE、DEV_LOG 前 40 行和 CURRENT。
+1. 运行 `ol context 查询词`，一次返回模块、项目约定、模式、交接单（若有）、架构、近期日志、当前断点与本地内容摘要 `base`。多解只返回候选，分类只返回节点。
+2. 新版交接单返回 `handoff_meta`。以本地 HEAD 为观察点，`handoff_diff` 对比留交接时的提交，`verified_diff` 对比明确记录的实测提交。dirty 为真时仅靠 HEAD 无法复现现场。兼容旧版纯文本交接单。
 
-**收尾阶段**（仅在用户明确发信号时触发——"做完了""收尾""下一个任务""`/openlog 收尾`"等）：
+**收尾阶段**按下方配置触发，同一份成果只记录一次。
 1. 在 DEV_LOG 顶部插一条新记录（时间戳 + 摘要 + 关键文件 + 关联 CURRENT 条目）
 2. 更新 CURRENT（"进行中"移走 / 标记新阻塞 / 刷新时间戳）
 3. **仅当**接口 / 依赖 / 关键文件变化时才改 ARCHITECTURE
 4. DEV_LOG > 500 行时自动归档老条目
 
-### 为低 token 设计
+### 设置收尾模式
 
-- 接手已有模块：**~700-1000 tokens**，无需 grep，无需全代码库探索
-- 新建模块：**~300 tokens**
-- 收尾：**~150-400 tokens**（多数情况下跳过 ARCHITECTURE 更新）
+在对话中用 `/openlog mode` 查看当前模式，用 `/openlog mode milestone` 切换到里程碑模式。命令行对应 `ol mode` 和 `ol mode milestone`。设置保存在项目共用的 `OpenLog/config.json` 中，例如 `{"wrapup_mode": "milestone"}`。未配置的项目默认使用手动模式。
+
+| 模式 | 配置值 | 何时记录 |
+| --- | --- | --- |
+| 手动模式（默认） | `manual` | 用户明确要求后记录 |
+| 任务模式 | `task` | 每个明确的开发任务完成后记录 |
+| 里程碑模式 | `milestone` | 每个开发批次验收通过后汇总记录一次 |
+| 提交模式 | `commit` | 指定的 Git 提交成功并核验哈希后记录 |
+
+任何模式下都可以用 `/openlog 收尾` 单次记录。别名 `/openlog commit` 同样只请求记日志，不执行 Git 提交。使用提交模式时，请事先说明要记录哪次提交，或提供提交哈希。收尾由使用 OpenLog 的 agent 在工作流内执行，无后台监听或 Git 钩子。
+
+可用 `ol wrapup-check milestone-accepted` 或 `ol wrapup-check commit-completed --commit <SHA>` 只读预览判定结果，用 `ol wrapup-check --help` 查看全部事件。配置无效时判定会报错，`ol check` 也会检查配置。
+
+### Agent 检查
+
+- DEV_LOG 最多读取前 40 行，标准时间戳日志只返回其中最近两条。省略内容时标记 `log_more`。架构复核提醒优先采用无本地修改文件的 Git 最后变更时间，无法获取时使用文件修改时间。写入时才加载 `assets/zh/WRITE.md`。
+- 收尾时运行 `ol wrapup-check request --module ID --base BASE`，替换为实际事件并传入接手时的 ID、base。本地上下文已变时返回 `stale` 和退出码 1，需要重新接手、合并。比较范围包括模块信息、协作约定、模式及档案（日志只比较前 40 行）。预检不会跨命令持锁，实际写入使用下方命令。
+- `ol check` 检查索引、配置和模块档案。目录缺失、必需文件缺失、空文件、不可读或符号链接会报错，超过长度限制或发现未注册档案目录会警告。问题格式为 `[代码, 模块, 可选文件名]`。迁移时用 `ol check --index-only` 跳过档案检查。
+- `ol check --deep` 额外检查活动档案的 Markdown 本地链接、架构文件清单中的项目相对路径、超过 5 条的 inbox、超过 7 天的交接单、交接版本和架构复核条件（超过 30 天且至少有 5 条更新日志）。加 `--strict` 让警告也返回失败。检查始终只读。
+
+### 跨设备写入
+
+每个模块由一个主要开发端维护，不同模块可并行。`ol preflight Combat --base BASE` 检查本地冲突和当前分支已缓存的上游状态。加 `--fetch` 刷新远端引用，不合并。无上游时状态未知。未推送的其他副本变更对本地不可见。
+
+```bash
+# BASE 取自 ol context Combat，事件和证据按实际情况填写
+ol write Combat request --base "$BASE" <<'JSON'
+{"entry":"## 2026-01-01 12:00 — 测试通过","handoff":{"body":"待复核","environment":"Cloud","verified":"v1.2","deployed":"NAS v1.1","next_agent":"Mac","milestone":"M5"}}
+JSON
+```
+
+JSON 按需传入完整的 `current`、`architecture`、待插入的单条 `entry` 和 `handoff` 对象。实测提交明确时传 `handoff.verified_commit`。CLI 在本地解析为完整 SHA，自动采集时间和 Git 状态，未知字段填 null。已有交接单须确认后才可用 `--replace-handoff` 覆盖或 `--close-handoff` 关闭。关闭时将吸收的信息写入同一份变更。
+
+写入命令在本地锁内重查收尾事件、原始 base、合并冲突和上游同模块变更。单文件原子替换，多文件无整体事务保障，中断后应重新读取上下文。外部编辑器和不同 Git 副本不共用此锁。
 
 ## 自定义
 

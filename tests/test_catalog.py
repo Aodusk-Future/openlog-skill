@@ -1,7 +1,9 @@
 """Compatibility and workflow regressions, using only a temporary project."""
 
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -30,6 +32,196 @@ class CatalogWorkflow(unittest.TestCase):
 
     def add(self, ident, *options, kind="module"):
         self.cli("add", kind, ident, "--purpose", "Test module", *options)
+
+    def test_mode_is_project_local_and_independent_of_catalogue(self):
+        self.assertEqual(json.loads(self.cli("mode")), {"mode": "manual"})
+        self.assertFalse(self.directory.exists())
+        self.cli("init", "--lang", "en")
+        before = self.index.read_bytes()
+        config = self.directory / "config.json"
+        self.assertFalse(json.loads(self.cli("wrapup-check", "task-completed"))["wrap"])
+        self.assertFalse(config.exists())
+        config.write_text('{"team": "测试"}', encoding="utf-8")
+        self.assertEqual(json.loads(self.cli("mode"))["mode"], "manual")
+        self.cli("mode", "task")
+        with TemporaryDirectory() as other:
+            result = subprocess.check_output([sys.executable, str(CLI), "mode"], cwd=other)
+            self.assertEqual(json.loads(result), {"mode": "manual"})
+        self.cli("init")
+        self.cli("mode", "other", ok=False)
+        self.cli("add", "module", "CONFIG.json", "--purpose", "reserved", ok=False)
+        self.assertEqual(self.index.read_bytes(), before)
+        self.assertEqual(json.loads(config.read_text(encoding="utf-8")),
+                         {"team": "测试", "wrapup_mode": "task"})
+        (self.directory / ".openlog-write-lock").mkdir()
+        self.cli("mode", "commit", ok=False)
+        self.assertEqual(json.loads(self.cli("mode"))["mode"], "task")
+
+    def test_bad_config_cannot_trigger_wrapup(self):
+        self.cli("init")
+        config = self.directory / "config.json"
+        for content in ("{", "[]", '{"wrapup_mode": []}', '{"wrapup_mode": "auto"}'):
+            with self.subTest(content=content):
+                config.write_text(content)
+                check = json.loads(self.cli("check", ok=False))
+                self.assertFalse(check["valid"])
+                self.assertEqual(check["errors"][0][0], "invalid")
+                self.cli("mode", ok=False)
+                self.assertFalse(json.loads(self.cli("wrapup-check", "task-completed", ok=False))["wrap"])
+                if content in ("{", "[]"):
+                    self.cli("mode", "task", ok=False)
+                self.assertEqual(config.read_text(), content)
+        self.cli("mode", "manual")
+        self.cli("check")
+
+    def test_wrapup_events_and_manual_override(self):
+        self.cli("init")
+        self.add("A")
+        dossier = self.directory / "A"
+        (dossier / "HANDOFF.md").write_text("pending")
+        before = {p: p.read_bytes() for p in dossier.iterdir()}
+        for mode in ("manual", "task", "milestone", "commit"):
+            self.cli("mode", mode)
+            for event in ("request", "task-completed", "milestone-accepted", "commit-completed"):
+                with self.subTest(mode=mode, event=event):
+                    if mode == "commit" and event == "commit-completed":
+                        self.cli("wrapup-check", event, ok=False)  # no designated commit
+                        continue
+                    expected = event == "request" or (mode, event) in (
+                        ("task", "task-completed"), ("milestone", "milestone-accepted"))
+                    self.assertEqual(json.loads(self.cli("wrapup-check", event)),
+                                     {"mode": mode, "wrap": expected})
+            self.assertEqual(json.loads(self.cli("mode"))["mode"], mode)
+        self.cli("wrapup-check", "milestone-started", ok=False)
+        self.cli("wrapup-check", "request", "--commit", "abcd", ok=False)
+        self.assertEqual({p: p.read_bytes() for p in dossier.iterdir()}, before)
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_designated_commit_is_verified_in_project(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
+
+        self.cli("mode", "commit")
+        git("init", "--quiet")
+        check = ("wrapup-check", "commit-completed", "--commit")
+        self.cli(*check, "deadbeef", ok=False)
+        for message in ("designated", "unrelated"):
+            git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+                "commit", "--quiet", "--allow-empty", "--no-gpg-sign", "-m", message)
+        sha = git("rev-parse", "HEAD~1")
+        for invalid in ("HEAD", "--help", "0" * 40, git("rev-parse", "HEAD^{tree}")):
+            self.cli(*check, invalid, ok=False)
+        for ref in (sha, sha[:10]):
+            self.assertEqual(json.loads(self.cli(*check, ref)),
+                             {"mode": "commit", "wrap": True, "commit": sha})
+
+    def test_context_and_stale_guard(self):
+        self.cli("init")
+        self.cli("mode", "task")
+        self.add("scope", kind="category")
+        self.add("A", "--alias", "甲", "--parent", "scope")
+        self.add("B")
+        self.assertEqual(json.loads(self.cli("context", "scope"))["type"], "category")
+        self.assertEqual(json.loads(self.cli("context", "test", ok=False))["result"], "ambiguous")
+        self.assertEqual(json.loads(self.cli("context", "unknown", ok=False))["result"], "missing")
+        folder = self.directory / "A"
+        log = "".join(f"{i}\n" for i in range(40))
+        (folder / "DEV_LOG.md").write_text(log + "outside-context")
+        ctx = json.loads(self.cli("context", "甲"))
+        self.assertEqual(ctx["module"], self.find("A"))
+        self.assertEqual(ctx["mode"], "task")
+        self.assertEqual(ctx["rules"], self.cli("rules").rstrip())
+        self.assertEqual(ctx["dev_log"], log.rstrip())
+        self.assertTrue(ctx["log_more"])
+        self.assertNotIn("handoff", ctx)
+        self.assertNotIn("git", ctx)
+        self.assertEqual(ctx["current"], (folder / "CURRENT.md").read_text().rstrip())
+        self.assertIn("Test module", ctx["architecture"])
+        guard = ("wrapup-check", "task-completed", "--module", "A", "--base", ctx["base"])
+        (self.directory / "B" / "CURRENT.md").write_text("unrelated")
+        self.assertTrue(json.loads(self.cli(*guard))["wrap"])
+        self.cli(*guard[:-2], ok=False)
+        (folder / "CURRENT.md").write_text("new task")
+        self.assertEqual(json.loads(self.cli(*guard, ok=False)),
+                         {"wrap": False, "errors": [["stale", "A"]]})
+        (folder / "CURRENT.md").write_text(ctx["current"])
+        (folder / "HANDOFF.md").write_text("pending")
+        self.cli(*guard, ok=False)
+        self.assertEqual(json.loads(self.cli("context", "A"))["handoff"], "pending")
+        self.assertEqual((folder / "CURRENT.md").read_text(), ctx["current"])
+
+    def test_dossier_checks(self):
+        self.cli("init", "--lang", "en")
+        self.add("group", kind="category")
+        self.add("A")
+        folder = self.directory / "A"
+        self.assertTrue(json.loads(self.cli("check"))["valid"])
+        (folder / "CURRENT.md").rename(folder / "moved")
+        for command in [("context", "A"), ("check",)]:
+            result = json.loads(self.cli(*command, ok=False))
+            self.assertEqual(result["errors"], [["missing", "A", "CURRENT.md"]])
+        self.cli("check", "--index-only")
+        (folder / "CURRENT.md").write_text("  ")
+        self.assertEqual(json.loads(self.cli("check", ok=False))["errors"][0][0], "empty")
+        (folder / "CURRENT.md").write_text("x\n" * 30)
+        (folder / "DEV_LOG.md").write_text("x\n" * 501)
+        (self.directory / "Old").mkdir()
+        (self.directory / "Old" / "CURRENT.md").write_text("old")
+        result = json.loads(self.cli("check"))
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["warnings"], [["archive_review", "A"],
+                         ["too_long", "A", "CURRENT.md"], ["unregistered", "Old"]])
+        (folder / "HANDOFF.md").symlink_to(self.index)
+        result = json.loads(self.cli("context", "A", ok=False))
+        self.assertEqual(result, {"errors": [["symlink", "A", "HANDOFF.md"]]})
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_log_window_and_architecture_history(self):
+        self.cli("init")
+        self.add("A")
+        arch = self.directory / "A" / "ARCHITECTURE.md"
+        log = self.directory / "A" / "DEV_LOG.md"
+        subprocess.run(["git", "init", "--quiet"], cwd=self.root, check=True)
+        subprocess.run(["git", "add", "OpenLog"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                        "commit", "--quiet", "--no-gpg-sign", "-m", "base"], cwd=self.root,
+                       env=dict(os.environ, GIT_COMMITTER_DATE="2001-01-01T00:00:00Z"), check=True)
+        arch.touch()  # recent checkout time, old Git revision
+        entries = [f"## 2020-01-0{i} 10:00 — item {i}\n" for i in range(6, 0, -1)]
+        log.write_text("".join(entries), encoding="utf-8")
+        ctx = json.loads(self.cli("context", "A"))
+        self.assertEqual(ctx["warnings"], [["architecture_review", "A"]])
+        self.assertEqual(ctx["dev_log"], "".join(entries[:2]).rstrip())
+        self.assertTrue(ctx["log_more"])
+        guard = ("wrapup-check", "request", "--module", "A", "--base", ctx["base"])
+        self.assertTrue(json.loads(self.cli(*guard))["wrap"])
+        log.write_text("".join(entries[:-1]), encoding="utf-8")
+        self.assertFalse(json.loads(self.cli(*guard, ok=False))["wrap"])
+        arch.write_text("updated locally")
+        self.assertNotIn("warnings", json.loads(self.cli("context", "A")))
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git")
+    def test_handoff_snapshot(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
+
+        self.cli("init")
+        self.add("A")
+        self.assertIsNone(json.loads(self.cli("snapshot"))["git"])
+        git("init", "--quiet")
+        git("symbolic-ref", "HEAD", "refs/heads/work")
+        self.assertEqual(json.loads(self.cli("snapshot"))["git"],
+                         {"branch": "work", "commit": None, "dirty": True})
+        git("add", "OpenLog")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "commit", "--quiet", "--no-gpg-sign", "-m", "base")
+        sha = git("rev-parse", "HEAD")
+        self.assertEqual(json.loads(self.cli("snapshot"))["git"],
+                         {"branch": "work", "commit": sha, "dirty": False})
+        git("checkout", "--quiet", "--detach")
+        (self.directory / "A" / "HANDOFF.md").write_text("pending")
+        self.assertEqual(json.loads(self.cli("context", "A"))["git"],
+                         {"branch": None, "commit": sha, "dirty": True})
 
     def test_resolution_move_and_status(self):
         self.cli("init", "--lang", "zh")
@@ -69,13 +261,15 @@ class CatalogWorkflow(unittest.TestCase):
                 self.index.write_bytes(original.encode())
                 self.assertEqual(self.find("Combat")["purpose"], "A | B")
                 self.cli("browse")
-                self.cli("check")
+                self.cli("check", "--index-only")
+                self.assertEqual(json.loads(self.cli("check", ok=False))["errors"],
+                                 [["invalid_directory", "Combat"]])
                 self.cli("init")
                 self.assertEqual(self.index.read_bytes(), original.encode())
                 self.cli("edit", "Combat", "--status", "done")
                 self.assertIn(headers, self.index.read_bytes().decode())
                 self.add("CombatUI")
-                self.assertEqual(json.loads(self.cli("check"))["format"], "flat")
+                self.assertEqual(json.loads(self.cli("check", "--index-only"))["format"], "flat")
                 self.add("game", kind="category")
                 self.cli("edit", "Combat", "--parent", "game")
                 self.assertEqual(self.find("Combat")["path"], "/game/Combat")

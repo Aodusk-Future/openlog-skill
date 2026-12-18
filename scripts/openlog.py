@@ -1,4 +1,4 @@
-"""OpenLog catalogue CLI. Run from the project root, or pass --root PROJECT."""
+"""OpenLog project CLI. Run from the project root, or pass --root PROJECT."""
 
 import argparse
 from contextlib import contextmanager
@@ -12,20 +12,29 @@ import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from openlog_catalog import Catalog, Document, Node, key
+from openlog_context import FILES, audit, context
+from openlog_git import preflight, resolve_commit, snapshot
+from openlog_handoff import handoff_context
+from openlog_write import prepare
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
-FILES = ("ARCHITECTURE.md", "DEV_LOG.md", "CURRENT.md")
 STATUS = {"active": "🟢 active", "paused": "🟡 paused", "done": "✅ done"}
+WRAPUP_EVENTS = {
+    "manual": "request",
+    "task": "task-completed",
+    "milestone": "milestone-accepted",
+    "commit": "commit-completed",
+}
 
 
 @contextmanager
 def writer(directory):
-    # One lock covers re-reading the current index, validating, and publishing.
+    # Keep the final base comparison and publication in one local critical section.
     lock = directory / ".openlog-write-lock"
     try:
         lock.mkdir()
     except FileExistsError:
-        raise ValueError(f"index busy: {lock}. Retry after the writer exits. "
+        raise ValueError(f"OpenLog busy: {lock}. Retry after the writer exits. "
                          "If interrupted, remove the empty lock directory after checking for active writers.")
     try:
         yield
@@ -76,7 +85,75 @@ def describe(catalog, node):
 
 
 def emit(value):
-    print(json.dumps(value, ensure_ascii=False))
+    print(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def read_config(path):
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError as error:
+        raise ValueError(f"invalid {path}: {error}") from error
+    if not isinstance(config, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    return config
+
+
+def wrapup_mode(path):
+    mode = read_config(path).get("wrapup_mode", "manual")
+    if not isinstance(mode, str) or mode not in WRAPUP_EVENTS:
+        raise ValueError(f"invalid wrapup_mode in {path}: choose from {', '.join(WRAPUP_EVENTS)}")
+    return mode
+
+
+def inspect_module(root, ident, base, mode, *, fetch=False):
+    directory = root / "OpenLog"
+    doc = Document((directory / "INDEX.md").read_text(encoding="utf-8"))
+    node = doc.catalog.ids.get(key(ident))
+    if not node or node.kind != "module":
+        raise ValueError(f"unknown module ID: {ident}")
+    latest = context(directory, describe(doc.catalog, node), doc.prefix, mode, guard=True)
+    if "errors" in latest:
+        return latest
+    if base is not None and latest["base"] != base:
+        return {"errors": [["stale", node.id]]}
+    result = preflight(root, node.id, fetch=fetch)
+    result.update(id=node.id, base=latest["base"], handoff="handoff" in latest)
+    return result
+
+
+def check_wrapup(args, mode, patch=None):
+    if (args.module is None) != (args.base is None):
+        raise ValueError("pass --module ID and --base together")
+    if args.commit is not None and args.event != "commit-completed":
+        raise ValueError("--commit only applies to commit-completed")
+    wrap = args.event in ("request", WRAPUP_EVENTS[mode])
+    result = {"mode": mode, "wrap": wrap}
+    if wrap and args.event == "commit-completed":
+        result["commit"] = resolve_commit(args.root, args.commit)
+        if not result["commit"]:
+            raise ValueError("commit-completed requires a verified Git commit hash")
+    if wrap and args.module is not None:
+        state = inspect_module(args.root, args.module, args.base, mode)
+        if "errors" in state:
+            emit({"wrap": False, "errors": state["errors"]})
+            return 1
+        if args.command == "write":
+            folder = args.root / "OpenLog" / state["id"]
+            updates = prepare(folder, patch, replace_handoff=args.replace_handoff)
+            if "commit" in result and result["commit"] not in patch.get("entry", ""):
+                raise ValueError("include the full designated commit in entry")
+            if args.close_handoff and (not state["handoff"] or "handoff" in patch):
+                raise ValueError("close requires an existing handoff and only absorbed updates")
+            for name, body in updates.items():
+                publish(folder / name, body)
+            result["written"] = list(updates)
+            if args.close_handoff:
+                (folder / "HANDOFF.md").unlink()
+                result["closed"] = True
+    emit(result)
+    return 0
 
 
 def lookup(catalog, query):
@@ -91,14 +168,33 @@ def lookup(catalog, query):
 def read_command(doc, args):
     catalog = doc.catalog
     if args.command == "check":
-        emit({"valid": True, "nodes": len(catalog.ids), "format": "flat" if doc.legacy else "tree"})
+        result = {"valid": True, "nodes": len(catalog.ids), "format": "flat" if doc.legacy else "tree"}
+        if not args.index_only:
+            errors, warnings = audit(args.root / "OpenLog", catalog, deep=args.deep)
+            if errors:
+                result.update(valid=False, errors=errors)
+            if warnings:
+                result["warnings"] = warnings
+                if args.strict:
+                    result["valid"] = False
+        emit(result)
+        return int(not result["valid"])
     elif args.command == "rules":
         print(doc.prefix.rstrip())
-    elif args.command == "find":
+    elif args.command in ("find", "context"):
         node = lookup(catalog, args.query)
         if node is None:
             return 1
-        emit(describe(catalog, node))
+        module = describe(catalog, node)
+        if args.command == "find" or node.kind == "category":
+            emit(module)
+        else:
+            directory = args.root / "OpenLog"
+            result = context(directory, module, doc.prefix, wrapup_mode(directory / "config.json"))
+            if "handoff" in result:
+                result.update(handoff_context(args.root, result["handoff"], snapshot(args.root)))
+            emit(result)
+            return int("errors" in result)
     elif args.command == "browse":
         parent = ""
         if args.query:
@@ -154,8 +250,32 @@ def parser():
     subs = cli.add_subparsers(dest="command", required=True)
     init = subs.add_parser("init", help="initialize the catalogue if absent")
     init.add_argument("--lang", choices=("en", "zh"), default="zh")
+    mode = subs.add_parser("mode", help="show or set the project's wrap-up mode (default: manual)")
+    mode.add_argument("mode", nargs="?", choices=WRAPUP_EVENTS)
+    check = subs.add_parser("wrapup-check", help="decide whether an event calls for wrap-up (read-only)")
+    write = subs.add_parser("write", help="apply a guarded module patch from JSON stdin")
+    write.add_argument("module", help="exact module ID")
+    write.add_argument("--base", required=True)
+    handoff = write.add_mutually_exclusive_group()
+    handoff.add_argument("--replace-handoff", action="store_true", help="only after explicit confirmation")
+    handoff.add_argument("--close-handoff", action="store_true", help="after confirmed absorption into patch")
+    for command in (check, write):
+        command.add_argument("event", choices=WRAPUP_EVENTS.values())
+        command.add_argument("--commit", help="designated Git commit hash for commit-completed")
+    pre = subs.add_parser("preflight", help="check module changes and upstream state")
+    pre.add_argument("module")
+    pre.add_argument("--base", help="compare against original context")
+    pre.add_argument("--fetch", action="store_true", help="refresh remote refs without merging")
+    check.add_argument("--module", help="exact module ID for stale-context detection")
+    check.add_argument("--base", help="base returned by context, requires --module")
+    subs.add_parser("context", help="resolve and read one module").add_argument("query")
+    subs.add_parser("snapshot", help="read the local branch, commit and working tree state")
     subs.add_parser("rules", help="print the project preamble and collaboration rules")
-    subs.add_parser("check", help="validate index structure and tree relationships")
+    audit_cli = subs.add_parser("check", help="validate settings, catalogue and module files")
+    levels = audit_cli.add_mutually_exclusive_group()
+    levels.add_argument("--deep", action="store_true", help="check references, age and version evidence")
+    audit_cli.add_argument("--strict", action="store_true", help="fail on warnings as well as errors")
+    levels.add_argument("--index-only", action="store_true", help="skip module files")
     subs.add_parser("find", help="resolve ID, path, name, alias, or keyword").add_argument("query")
     browse = subs.add_parser("browse", help="list children of a node or the root")
     browse.add_argument("query", nargs="?")
@@ -173,10 +293,36 @@ def parser():
     return cli
 
 
-def main():
-    args = parser().parse_args()
+def run(args):
     directory = args.root / "OpenLog"
     path = directory / "INDEX.md"
+    config = directory / "config.json"
+    if args.command == "mode":
+        if args.mode is None:
+            emit({"mode": wrapup_mode(config)})
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            with writer(directory):
+                settings = read_config(config)
+                settings["wrapup_mode"] = args.mode
+                publish(config, json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+            emit({"mode": args.mode})
+        return 0
+    if args.command == "preflight":
+        result = inspect_module(args.root, args.module, args.base, wrapup_mode(config), fetch=args.fetch)
+        emit(result)
+        return int("errors" in result)
+    if args.command == "write":
+        patch = json.load(sys.stdin)
+        with writer(directory):
+            return check_wrapup(args, wrapup_mode(config), patch)
+    if args.command == "wrapup-check":
+        return check_wrapup(args, wrapup_mode(config))
+    if args.command == "snapshot":
+        emit({"git": snapshot(args.root)})
+        return 0
+    if args.command == "check":
+        wrapup_mode(config)
     if args.command == "init":
         directory.mkdir(parents=True, exist_ok=True)
     if args.command in ("init", "add", "edit"):
@@ -192,8 +338,22 @@ def main():
     return read_command(Document(path.read_bytes().decode("utf-8")), args)
 
 
-if __name__ == "__main__":
+def main():
+    args = parser().parse_args()
     try:
-        sys.exit(main())
+        return run(args)
     except (OSError, ValueError) as error:
-        sys.exit(f"OpenLog: {error}")
+        if args.command in ("context", "check", "wrapup-check", "write", "preflight"):
+            result = {"errors": [["io" if isinstance(error, OSError) else "invalid", str(error)]]}
+            if args.command == "check":
+                result["valid"] = False
+            if args.command in ("wrapup-check", "write"):
+                result["wrap"] = False
+            emit(result)
+        else:
+            print(f"OpenLog: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
